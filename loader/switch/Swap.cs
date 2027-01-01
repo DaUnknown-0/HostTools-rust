@@ -13,7 +13,7 @@ namespace TorRust
 {
     internal sealed class Swap
     {
-        private readonly string bepInEx, plugins, original;
+        private readonly string bepInEx, plugins, original, aside;
         private readonly Action<string> log;
         private readonly RustState state;
         private string Installed => Path.Combine(bepInEx, "rust", "installed.txt");
@@ -22,11 +22,18 @@ namespace TorRust
         {
             (this.bepInEx, this.plugins, this.log) = (bepInEx, plugins, log);
             original = Path.Combine(bepInEx, "rust", "original");
+            aside = Path.Combine(bepInEx, "rust", "aside");
             state = new RustState(bepInEx);
         }
 
         /// <summary>Once per start of the game, before the plugins are loaded.</summary>
         public static void AtStart(string bepInEx, string plugins, Action<string> log) => new Swap(bepInEx, plugins, log).Run();
+
+        /// <summary>"Enable Vanilla" in the Mod Manager: nothing runs but what comes with The Other Roles, in the original, and Forgotten Fixes, which then is
+        /// only the Mod Manager in the main menu. "vanilla" in the state is what the player wants, "mode" what the plugins are now. All other DLLs wait in
+        /// rust/aside, also those of mods that are none of ours.</summary>
+        private bool Vanilla => state["vanilla"] == "on";
+        private static readonly string[] Normal = { Base, "Reactor", "Mini.RegionInstall" };
 
         /// <summary>Mods that are here only in Rust, by their guid: out of the package for a new installation (rust/setup.txt, one per line, read once), or
         /// fetched in the Mod Manager (state "added").</summary>
@@ -36,7 +43,7 @@ namespace TorRust
             string file = Path.Combine(bepInEx, "rust", "setup.txt");
             if (!File.Exists(file)) return;
             state["added"] = string.Join(",", Added.Union(Lines(file).Select(l => l.Trim()).Where(l => l != "")));
-            state["want"] = "rust";
+            (state["want"], state["vanilla"]) = ("rust", "");
             state.Save();
             File.Delete(file);
             log("new installation: " + state["added"]);
@@ -46,7 +53,15 @@ namespace TorRust
         {
             Setup();
             if (!state.Wanted && !state.Active && state["active"] != "switching") return;
+            bool again = false;
             if (state["active"] == "switching") { log("the last change was broken off, taking it back"); Restore(); }
+            else if (state.Active && state["start"] != "ok" && state["mode"] == "vanilla")
+            {
+                // Once may be a window that was closed early. Twice, or with a reason: all mods come back, or nobody could ever reach the button again.
+                again = state["start"] != "again" && state["failed"] == "";
+                log("the last start did not reach the main menu" + (again ? "" : ", vanilla ends"));
+                if (!again) state["vanilla"] = "";
+            }
             else if (state.Active && state["start"] != "ok")
             {
                 // there has to be a C# version to go back to
@@ -56,6 +71,11 @@ namespace TorRust
             var package = state.Wanted ? RustPackage.Read(bepInEx) : null;
             if (state.Active && (!state.Wanted || package == null || !Intact(package))) Restore();
             if (!state.Wanted) { state.Save(); return; }
+            if (Vanilla && !state.Active && !CanBeVanilla(package))
+            {
+                log("the normal The Other Roles is not here, the mods stay on");
+                state["vanilla"] = "";
+            }
             if (!state.Active)
             {
                 string wrong = package == null ? "missing" : !package.Fits ? "bits" : package.Damaged() is string f ? "damaged " + f : null;
@@ -63,17 +83,23 @@ namespace TorRust
                 try { Install(package); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log(e.ToString()); GiveUp("files " + e.Message); state.Save(); return; }
             }
-            state["start"] = "begun";
+            state["start"] = again ? "again" : "begun";
             state["failed"] = "";
             state.Save();
-            log($"Rust version {package.Version} is active");
+            log(Vanilla ? "vanilla: The Other Roles as it is, and the Mod Manager in the main menu" : $"Rust version {package.Version} is active");
         }
 
         private void GiveUp(string why)
         {
             log($"the original mods stay active: {why}");
             if (state["active"] != "") Restore();
-            (state["want"], state["failed"], state["start"]) = ("", why, "");
+            (state["want"], state["failed"], state["start"], state["vanilla"]) = ("", why, "", "");
+        }
+        /// <summary>The DLL of the original is here, and this mod is in the package: without one of them nobody could switch back.</summary>
+        private bool CanBeVanilla(RustPackage package)
+        {
+            var have = Plugins();
+            return package != null && Chosen(package, have).Count == 1 && have.Any(h => h.Name == Base && !References(h.File).Contains(Host));
         }
 
         /// <summary>The files in plugins are the ones of this package, and it still is the same mods that change over.</summary>
@@ -84,7 +110,7 @@ namespace TorRust
             var before = Directory.Exists(original) ? Directory.GetFiles(original, "*.dll", SearchOption.AllDirectories).Select(AssemblyOf).ToHashSet() : new();
             var have = Plugins().Where(p => before.Contains(p.Name) || !ours.Contains(Path.GetRelativePath(plugins, p.File).Replace('\\', '/'))).ToList();
             var mods = Chosen(package, have);
-            return state["version"] == package.Version && state["mods"] == Versions(package, mods)
+            return (state["mode"] == "vanilla") == Vanilla && state["version"] == package.Version && state["mods"] == Versions(package, mods)
                 && ours.All(f => File.Exists(At(f)) && (f == TorPack.File || package.Files.Any(i => i.Path == f && new FileInfo(At(f)).Length == i.Size)))
                 && !have.Any(p => !ours.Contains(Path.GetRelativePath(plugins, p.File).Replace('\\', '/')) && mods.Any(m => m.Assembly == p.Name));
         }
@@ -93,10 +119,11 @@ namespace TorRust
 
         /// <summary>What changes over: only what the player has in C# or got in Rust. The file may have any name.
         /// The Bare ones have no .NET classes any more in Rust: they stay as long as there is a C# mod that needs theirs. The Other Roles goes last, and it
-        /// has to be the version ours was written after.</summary>
+        /// has to be the version ours was written after. Vanilla: this mod alone.</summary>
         private List<RustPackage.Mod> Chosen(RustPackage package, List<(string File, string Name)> have)
         {
-            var mods = package.Mods.Where(m => have.Any(h => h.Name == m.Assembly) || Added.Contains(m.Guid)).ToList();
+            if (!Vanilla) state["tor_kept"] = "";
+            var mods = package.Mods.Where(m => (!Vanilla || m.Guid == Main) && (have.Any(h => h.Name == m.Assembly) || Added.Contains(m.Guid))).ToList();
             foreach (string bare in Bare)
             {
                 if (mods.Find(m => m.Assembly == bare) is not { } mod) continue;
@@ -105,10 +132,22 @@ namespace TorRust
                 string other = bare != Base ? null : have.Where(h => h.Name == Base && !References(h.File).Contains(Host)).Select(h => AssemblyName.GetAssemblyName(h.File).Version!.ToString(3)).FirstOrDefault(v => v != basis);
                 if (need.Count == 0 && other == null) continue;
                 log($"{mod.Name} stays in C#: " + (other != null ? $"it is version {other}, not {basis}" : "needed by " + string.Join(", ", need)));
+                if (bare == Base) state["tor_kept"] = other ?? string.Join(", ", need);
                 mods.Remove(mod);
             }
+            if (mods.Find(m => m.Assembly == Base) is { } tor && StaysOriginal(mods, tor, have)) { log($"{tor.Name} stays in C#: " + (state["tor"] == "" ? "nobody else needs the mods here" : "chosen")); mods.Remove(tor); }
             return mods;
         }
+        /// <summary>The Other Roles in C# or in Rust: everybody in a lobby needs the same one. "tor" in the state is what the player chose in the Mod Manager,
+        /// "original" or "rust". Without a choice it stays the original while he only has mods that nobody else has to have: his friends may have nothing but
+        /// the normal The Other Roles, and with ours in Rust he could not start a round with them.</summary>
+        private bool StaysOriginal(List<RustPackage.Mod> mods, RustPackage.Mod tor, List<(string File, string Name)> have)
+        {
+            bool here = have.Any(h => h.Name == Base && !References(h.File).Contains(Host))
+                || Directory.Exists(original) && Directory.GetFiles(original, "*.dll", SearchOption.AllDirectories).Any(f => AssemblyOf(f) == Base);
+            return here && (state["tor"] == "original" || state["tor"] == "" && !Added.Contains(tor.Guid) && mods.Count > 1 && mods.All(m => m == tor || ForOne.Contains(m.Assembly)));
+        }
+        private static readonly string[] ForOne = { "HostFixPlugin", "UnknownsSmokescreen" };
         private const string Base = "TheOtherRoles", Host = "TorRustHost", Main = "com.tormod.usefultorstuff";
         private static readonly string[] Bare = { "UnknownsAtlas", Base };
         /// <summary>Built against it, or looks up one of its classes by name. The words after which mods share data are no classes.</summary>
@@ -132,7 +171,11 @@ namespace TorRust
             if (pictures != null) TorPack.Write(pictures, At(TorPack.File));
             foreach (var (file, name) in have)
             {
-                if (mods.Find(m => m.Assembly == name) is not { } mod) continue;
+                if (mods.Find(m => m.Assembly == name) is not { } mod)
+                {
+                    if (Vanilla && name != null && !Normal.Contains(name)) Move(file, Path.Combine(aside, Path.GetRelativePath(plugins, file)));
+                    continue;
+                }
                 if (References(file).Contains(Host)) { File.Delete(file); state["added"] = string.Join(",", Added.Append(mod.Guid)); }   // put there by hand out of a package: nothing to go back to
                 else Move(file, Path.Combine(original, Path.GetRelativePath(plugins, file)));
             }
@@ -142,7 +185,7 @@ namespace TorRust
                 Directory.CreateDirectory(Path.GetDirectoryName(At(f.Path))!);
                 File.Copy(Path.Combine(package.Folder, f.Path), At(f.Path));
             }
-            (state["active"], state["version"], state["mods"]) = ("rust", package.Version, Versions(package, mods));
+            (state["active"], state["version"], state["mods"], state["mode"]) = ("rust", package.Version, Versions(package, mods), Vanilla ? "vanilla" : "");
             log($"{mods.Count} mods changed over to Rust: {string.Join(", ", mods.Select(m => m.Name))}");
         }
 
@@ -156,17 +199,17 @@ namespace TorRust
                 if (IsOurs(f)) File.Delete(At(f));
                 else log($"{f} is not from the Rust version, it stays");
             }
-            if (Directory.Exists(original))
-                foreach (string file in Directory.GetFiles(original, "*", SearchOption.AllDirectories))
+            foreach (string from in new[] { original, aside }.Where(Directory.Exists))
+                foreach (string file in Directory.GetFiles(from, "*", SearchOption.AllDirectories))
                 {
-                    string to = At(Path.GetRelativePath(original, file));
-                    if (File.Exists(to)) Move(file, Path.Combine(bepInEx, "rust", "replaced", Path.GetRelativePath(original, file)));
+                    string to = At(Path.GetRelativePath(from, file));
+                    if (File.Exists(to)) Move(file, Path.Combine(bepInEx, "rust", "replaced", Path.GetRelativePath(from, file)));
                     else Move(file, to);
                 }
             foreach (string folder in rust.Select(f => Path.GetDirectoryName(At(f))!).Distinct())
                 if (Path.GetFullPath(folder) != Path.GetFullPath(plugins) && Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
             File.Delete(Installed);
-            (state["active"], state["version"], state["mods"], state["start"]) = ("", "", "", "");
+            (state["active"], state["version"], state["mods"], state["start"], state["mode"]) = ("", "", "", "", "");
             log("the original mods are back");
         }
 
