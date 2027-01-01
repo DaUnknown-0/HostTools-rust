@@ -5,7 +5,8 @@ set -e
 cd "$(dirname "$0")"
 mkdir -p out/native lib
 [ -f lib/TheOtherRoles.dll ] || curl -fL --retry 3 -o lib/TheOtherRoles.dll https://github.com/TheOtherRolesAU/TheOtherRoles/releases/download/v4.8.0/TheOtherRoles.dll
-for p in loader/switch loader/host loader/mods/HostFixPlugin; do dotnet build "$p" -c Release -p:AmongUsLatest=C:/nonexistent -v q; done
+# without the number of the commit in it the switch and the host are the same bytes in every repository
+for p in loader/switch loader/host loader/mods/HostFixPlugin; do dotnet build "$p" -c Release -p:AmongUsLatest=C:/nonexistent -p:IncludeSourceRevisionInInformationalVersion=false -v q; done
 bash tools/cargo.sh build --release -p dll-hosttools
 cp loader/host/bin/Release/net6.0/TorRustHost.dll loader/mods/HostFixPlugin/bin/Release/net6.0/HostFixPlugin.dll out/
 cp target/i686-pc-windows-msvc/release/hosttools.dll out/native/
